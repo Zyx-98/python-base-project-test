@@ -70,6 +70,16 @@ Using the call-site inventory from step 4, re-grep for every call site of every 
 
 Before adding a new method name, check if an existing one can be renamed or extended to cover the case. Don't end up with two methods that do almost the same query for no reason. The end state should have fewer total public methods than today, not more.
 
+### 7. Controller/query-schema layer: replace hand-written filter-building with a declarative mapping
+
+This product's controllers (routers/views — find the actual layer, framework may not be FastAPI) currently build `filters`/`custom_filters` for repository calls by hand, e.g. a per-field `if query.x is not None: filters.append(FilterCondition(...))` block repeated in each service/controller method. Find every place that currently does this (grep for `FilterCondition(` and `custom_filters\[` / `custom_filters =` outside `base_repository.py` itself) and replace it with a declarative version:
+
+- Define query-param schemas (Pydantic `BaseModel` or this product's equivalent request-validation layer) where each filterable field declares its own mapping via field metadata — e.g. a `filter_field(operator, target=None)` helper that stores `{"filter_op": operator, "filter_target": target}` on the field, and a `custom_filter_field(name=None)` helper for fields that feed `custom_filters` instead.
+- Write two small, shared, reusable functions — e.g. `to_filter_conditions(query) -> list[FilterCondition]` and `to_custom_filters(query) -> dict[str, Any]` — that walk the schema's fields once, read that metadata, skip `None` values, and produce the `filters`/`custom_filters` arguments. These live in one shared module (e.g. alongside the query schemas), not duplicated per endpoint.
+- Every list/search endpoint's service method then becomes `self.repository.get(filters=to_filter_conditions(query), custom_filters=to_custom_filters(query), search=query.search, ...)` — no per-field `if` branches at any call site.
+- This does not change `allow_filter`/`allow_include`/`allow_sort` enforcement in the repository at all — the repository-side whitelist stays the sole security boundary; the schema layer is purely about removing boilerplate at the call site, not a trust boundary itself. A schema field must still map to something present in the target repository's `allow_filter`/`custom_filter_registry`, or the existing `FilterNotAllowedError`/`UnknownCustomFilterError` will correctly reject it at call time — don't try to validate that overlap in the schema layer too.
+- If existing endpoints' hand-written filter-building blocks are being replaced, confirm each replacement produces the same `FilterCondition`/`custom_filters` values for the same query params (same field name, same operator, same value shape) — this is a call-site refactor, not a behavior change to what gets filtered.
+
 ## Constraints
 
 - Keep `FilterCondition`, `FilterOperator`, `RelationConfig`, `IncludeSpec`, `SortCondition`, `CustomFilterConfig`, and the `*NotAllowedError` exception classes — these are the public query vocabulary and don't need to change shape unless the method unification forces it.
