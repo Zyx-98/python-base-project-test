@@ -1,5 +1,19 @@
+from datetime import datetime
+
 from sqlalchemy import ForeignKey, and_, func, or_
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
+
+
+class SoftDeleteMixin:
+    """Adds a nullable deleted_at column. NULL = active, non-null =
+    soft-deleted (and records when). Auto-filtered on every SELECT via
+    with_loader_criteria in app/database.py's do_orm_execute listener,
+    same mechanism as ScopedMixin — pass execution_options
+    skip_soft_delete_scope=True to bypass (see BaseRepository)."""
+
+    @declared_attr
+    def deleted_at(cls) -> Mapped[datetime | None]:
+        return mapped_column(nullable=True)
 
 
 class CorporationIdMixin:

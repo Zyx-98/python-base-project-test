@@ -127,6 +127,18 @@ class BaseRepository(Generic[ModelType]):
     def _base_query(self):
         return select(self.model)
 
+    def _exec_options(
+        self,
+        query,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
+    ):
+        if skip_tenant_scope:
+            query = query.execution_options(skip_tenant_scope=True)
+        if skip_soft_delete_scope:
+            query = query.execution_options(skip_soft_delete_scope=True)
+        return query
+
     def _resolve_field(self, query, path: str, joined: set[str]):
         parts = path.split(".")
         current_model = self.model
@@ -314,6 +326,8 @@ class BaseRepository(Generic[ModelType]):
         sorts: list[SortCondition] | None = None,
         limit: int = 50,
         offset: int = 0,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
     ) -> Sequence[ModelType]:
         joined: set[str] = set()
 
@@ -331,6 +345,7 @@ class BaseRepository(Generic[ModelType]):
             # LIMIT/OFFSET reflect parent rows, not joined rows.
             pk_column = self.model.__mapper__.primary_key[0]
             id_query = query.with_only_columns(distinct(pk_column)).limit(limit).offset(offset)
+            id_query = self._exec_options(id_query, skip_tenant_scope, skip_soft_delete_scope)
             id_result = await self.session.execute(id_query)
             ids = [row[0] for row in id_result.all()]
             if not ids:
@@ -339,11 +354,13 @@ class BaseRepository(Generic[ModelType]):
             fetch_query = self._base_query().where(pk_column.in_(ids))
             fetch_query = self._apply_includes(fetch_query, includes)
             fetch_query = self._apply_sort(fetch_query, sorts, set())
+            fetch_query = self._exec_options(fetch_query, skip_tenant_scope, skip_soft_delete_scope)
             result = await self.session.execute(fetch_query)
             return result.scalars().unique().all()
 
         query = self._apply_includes(query, includes)
         query = query.limit(limit).offset(offset)
+        query = self._exec_options(query, skip_tenant_scope, skip_soft_delete_scope)
         result = await self.session.execute(query)
         return result.scalars().unique().all()
 
@@ -352,6 +369,8 @@ class BaseRepository(Generic[ModelType]):
         filters: list[FilterCondition] | None = None,
         custom_filters: dict[str, Any] | None = None,
         search: str | None = None,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
     ) -> int:
         joined: set[str] = set()
         query = self._base_query()
@@ -362,6 +381,7 @@ class BaseRepository(Generic[ModelType]):
         pk_name = self.model.__mapper__.primary_key[0].name
         subquery = query.subquery()
         count_query = select(func.count(distinct(subquery.c[pk_name])))
+        count_query = self._exec_options(count_query, skip_tenant_scope, skip_soft_delete_scope)
         result = await self.session.execute(count_query)
         return result.scalar_one()
 
@@ -369,20 +389,29 @@ class BaseRepository(Generic[ModelType]):
         self,
         id_: Any,
         includes: list[str | IncludeSpec] | None = None,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
     ) -> ModelType | None:
         pk_column = self.model.__mapper__.primary_key[0]
         query = self._base_query().where(pk_column == id_)
         query = self._apply_includes(query, includes)
+        query = self._exec_options(query, skip_tenant_scope, skip_soft_delete_scope)
         result = await self.session.execute(query)
         return result.scalars().unique().one_or_none()
 
-    async def exists(self, filters: list[FilterCondition] | None = None) -> bool:
+    async def exists(
+        self,
+        filters: list[FilterCondition] | None = None,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
+    ) -> bool:
         joined: set[str] = set()
         query = self._base_query()
         query = self._apply_filters(query, filters or [], joined)
         pk_name = self.model.__mapper__.primary_key[0].name
         subquery = query.subquery()
         exists_query = select(subquery.c[pk_name]).limit(1)
+        exists_query = self._exec_options(exists_query, skip_tenant_scope, skip_soft_delete_scope)
         result = await self.session.execute(exists_query)
         return result.first() is not None
 
@@ -399,6 +428,18 @@ class BaseRepository(Generic[ModelType]):
         return instance
 
     async def delete(self, instance: ModelType) -> None:
+        """Soft-deletes if the model has SoftDeleteMixin's deleted_at
+        column, else falls back to a real SQL DELETE. Use hard_delete to
+        force a real delete on a soft-deletable model."""
+        if hasattr(instance, "deleted_at"):
+            instance.deleted_at = func.now()
+            await self.session.flush()
+            return
+
+        await self.session.delete(instance)
+        await self.session.flush()
+
+    async def hard_delete(self, instance: ModelType) -> None:
         await self.session.delete(instance)
         await self.session.flush()
 
@@ -423,6 +464,8 @@ class BaseRepository(Generic[ModelType]):
     async def find_one_by(
         self,
         includes: list[str | IncludeSpec] | None = None,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
         **kwargs,
     ) -> ModelType | None:
         """Returns None on 0 matches; does not raise on >1 — use get_by_id,
@@ -434,6 +477,7 @@ class BaseRepository(Generic[ModelType]):
             query = query.where(and_(*conditions))
         query = self._apply_includes(query, includes)
         query = query.limit(1)
+        query = self._exec_options(query, skip_tenant_scope, skip_soft_delete_scope)
 
         result = await self.session.execute(query)
         return result.scalars().unique().one_or_none()
@@ -444,6 +488,8 @@ class BaseRepository(Generic[ModelType]):
         sorts: list[SortCondition] | None = None,
         limit: int | None = None,
         offset: int = 0,
+        skip_tenant_scope: bool = False,
+        skip_soft_delete_scope: bool = False,
         **kwargs,
     ) -> Sequence[ModelType]:
         """Skips allow_filter/allow_sort validation — same trust boundary as
@@ -462,6 +508,7 @@ class BaseRepository(Generic[ModelType]):
         query = self._apply_includes(query, includes)
         if limit is not None:
             query = query.limit(limit).offset(offset)
+        query = self._exec_options(query, skip_tenant_scope, skip_soft_delete_scope)
 
         result = await self.session.execute(query)
         return result.scalars().unique().all()

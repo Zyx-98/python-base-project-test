@@ -54,6 +54,29 @@ def apply_tenant_scope(execute_state):
     )
 
 
+@event.listens_for(Session, "do_orm_execute")
+def apply_soft_delete_scope(execute_state):
+    """Auto-excludes soft-deleted rows (SoftDeleteMixin.deleted_at IS NULL,
+    see app/models/scoping.py) from every SELECT via with_loader_criteria.
+    Pass execution_options skip_soft_delete_scope=True to see deleted rows
+    (e.g. an admin "trash" view or restore flow). Unconditional — unlike
+    tenant scope, this doesn't depend on the current user."""
+    if not execute_state.is_select or execute_state.execution_options.get(
+        "skip_soft_delete_scope", False
+    ):
+        return
+
+    from app.models.scoping import SoftDeleteMixin
+
+    execute_state.statement = execute_state.statement.options(
+        with_loader_criteria(
+            SoftDeleteMixin,
+            lambda cls: cls.deleted_at.is_(None),
+            include_aliases=True,
+        )
+    )
+
+
 async def get_db() -> AsyncSession:
     async with async_session() as session:
         yield session
