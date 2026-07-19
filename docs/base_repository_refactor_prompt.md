@@ -4,14 +4,13 @@ Copy everything below the rule into Cursor Agent.
 
 ---
 
-Refactor this product's `base_repository.py` (find its actual path — likely `app/repositories/base_repository.py` or similar). Before changing anything:
+Refactor this product's `base_repository.py`. You have full repo context — before changing anything, use it to establish:
 
-1. Read the whole file first.
-2. Find and read the session-scoping/lifecycle setup it depends on (the equivalent of a `database.py` with tenant-scope / soft-delete `do_orm_execute` listeners, or wherever that logic actually lives in this repo — do not assume the file name, locate it).
-3. Find and read every model mixin the repository's scoping/soft-delete logic depends on (the equivalent of `scoping.py`).
-4. Enumerate every concrete repository subclass (`grep -rn "BaseRepository\[" --include="*.py"` or equivalent) and every call site of any `BaseRepository` method across the whole codebase (services, routes, tasks, scripts, tests) — not just one representative caller. Build a real inventory before touching anything; the rest of this prompt refers to "all call sites" and "all repositories," meaning what you find in this step, not a single example.
+- the session-scoping/lifecycle setup it depends on (tenant-scope / soft-delete `do_orm_execute`-style listeners, wherever that logic actually lives — don't assume a specific file name),
+- every model mixin that scoping/soft-delete logic depends on,
+- every concrete repository subclass and every call site of any `BaseRepository` method across the whole codebase (services, routes, tasks, scripts, tests) — the real inventory, not one representative caller.
 
-Do not assume this is a small app with one caller — check the actual scale (number of model/repository subclasses, number of call sites) before deciding how aggressively to simplify in Goal 5.
+The rest of this prompt refers to "all call sites" / "all repositories," meaning that real inventory. Do not assume this is a small app with one caller — the actual scale (number of repository subclasses, number of call sites) should drive how aggressively you simplify in Goal 5, not an assumption.
 
 ## Goals
 
@@ -25,7 +24,7 @@ Refactor so a single method — call it `get` — is the one query entrypoint fo
 - Add a thin single-row convenience on top of it — e.g. `get_one(...)` or `first(...)` — that calls `get(limit=1, ...)` and returns `ModelType | None` instead of a sequence. This is what `get_by_id` becomes: a call site can do `get_one(filters=[FilterCondition(field="id", operator=FilterOperator.EQ, value=id_)], includes=...)`, or keep a dedicated `get_by_id(id_, includes=..., ...)` thin wrapper around `get_one` if that reads better at call sites — your call, but it must go through the same `allow_include` / whitelist path `get`/`list` uses, not a separate code path.
 - Decide whether `count()` stays standalone (it has a different SELECT shape — `func.count(distinct(pk))` over a subquery — so it likely can't just call `get()`) or becomes a `count=True`-style flag on the same method. Prefer keeping `count()` separate if unifying it would make `get` return different types depending on a flag — don't make `get`'s return type conditional on a parameter.
 - Preserve the existing fan-out-safe pagination behavior in `list()` (the `fan_out_relations` / `__fan_out__` / distinct-PK-then-refetch logic) exactly — this is load-bearing for correct `limit`/`offset` when a filter/search/include joins a one-to-many relation, and must carry over into `get` unchanged in behavior.
-- Update `allow_include` enforcement so it's applied uniformly: right now `get_by_id`'s `includes` already goes through `_apply_includes` → `_build_load_option` → `IncludeNotAllowedError` if not in `allow_include`, so this check already exists — just make sure the unified `get` keeps it for both the single-row and multi-row paths, and doesn't accidentally bypass it anywhere `find_one_by`/`find_all` do today (those intentionally bypass `allow_filter`/`allow_sort` for trusted internal callers — see the comment above `_kwargs_to_conditions` — decide, based on the real call-site inventory from step 4 above, whether that trust boundary still earns its keep or should collapse into `get`/`get_one`; if you collapse it, `allow_include` must still gate what `find_one_by`/`find_all`-equivalent trusted calls can eager-load, same as today).
+- Update `allow_include` enforcement so it's applied uniformly: right now `get_by_id`'s `includes` already goes through `_apply_includes` → `_build_load_option` → `IncludeNotAllowedError` if not in `allow_include`, so this check already exists — just make sure the unified `get` keeps it for both the single-row and multi-row paths, and doesn't accidentally bypass it anywhere `find_one_by`/`find_all` do today (those intentionally bypass `allow_filter`/`allow_sort` for trusted internal callers — see the comment above `_kwargs_to_conditions` — decide, based on the real call-site inventory, whether that trust boundary still earns its keep or should collapse into `get`/`get_one`; if you collapse it, `allow_include` must still gate what `find_one_by`/`find_all`-equivalent trusted calls can eager-load, same as today).
 
 ### 2. Preserve pagination guarantees
 
@@ -57,14 +56,14 @@ Repository methods calling `session.flush()` (in `create`, `update`, `delete`, `
 
 ### 5. Remove redundant methods/files
 
-Using the real repository/model/call-site inventory you built in step 4 above (not an assumption about app size), evaluate whether all of these still earn their keep, and remove what doesn't. Weigh this against actual usage — a codebase with many repositories and call sites should be more conservative about deletion than a small one, since "no call sites found" is easy to get wrong with an incomplete grep:
+Using the real repository/model/call-site inventory (not an assumption about app size), evaluate whether all of these still earn their keep, and remove what doesn't. Weigh this against actual usage — a codebase with many repositories and call sites should be more conservative about deletion than a small one, since "no call sites found" is easy to get wrong with an incomplete search:
 
 - `find_one_by` / `find_all` — these exist to bypass `allow_filter`/`allow_sort` for "trusted internal" callers (see the comment above `_kwargs_to_conditions`). Decide, from the real call-site inventory: does this product actually need a separate trusted-bypass path, or can internal callers just use `get`/`get_one` with explicit `FilterCondition`s? Losing unpaginated fetch is NOT a reason to keep `find_all` — `get`'s `limit=None` already covers "fetch everything," so the only remaining difference would be the whitelist bypass itself. Only delete `find_one_by`/`find_all`/`_kwargs_to_conditions` if the inventory confirms nothing relies on the bypass semantics — if any caller does, keep them.
 - `upsert` vs `upsert_on_conflict` vs `get_or_create` — these overlap a lot (`upsert` and `get_or_create` both do check-then-act via `find_one_by`, differing only in whether they update on hit). If the product doesn't need the non-atomic race-prone versions anywhere, collapse to whichever subset is actually used, or keep all three only if each has a real distinct use case — don't keep methods with zero call sites "just in case," but don't delete methods with real call sites either.
 - `create_many` — keep only if bulk insert is an actual need for this product; otherwise drop it.
 - Search for any other dead code this refactor creates (e.g. `_kwargs_to_conditions` becomes unreachable if `find_one_by`/`find_all` are removed).
 
-Using the call-site inventory from step 4, re-grep for every call site of every method you touch or remove (`grep -rn "\.get_by_id\|\.list(\|\.count(\|\.find_one_by\|\.find_all\|\.upsert\|\.get_or_create\|\.create_many\|\.hard_delete" --include="*.py" .` adjusted to this repo's source root) and update every one of them — across all services/routes/tasks/scripts/tests, not just the repositories most similar to the example you read first.
+Re-check the call-site inventory for every method you touch or remove and update every one of them — across all services/routes/tasks/scripts/tests, not just the repositories most similar to the first one you looked at.
 
 ### 6. Prefer modify/rename over new methods
 
@@ -72,7 +71,7 @@ Before adding a new method name, check if an existing one can be renamed or exte
 
 ### 7. Controller/query-schema layer: replace hand-written filter-building with a declarative mapping
 
-This product's controllers (routers/views — find the actual layer, framework may not be FastAPI) currently build `filters`/`custom_filters` for repository calls by hand, e.g. a per-field `if query.x is not None: filters.append(FilterCondition(...))` block repeated in each service/controller method. Find every place that currently does this (grep for `FilterCondition(` and `custom_filters\[` / `custom_filters =` outside `base_repository.py` itself) and replace it with a declarative version:
+This product's controllers (routers/views — find the actual layer, framework may not be FastAPI) currently build `filters`/`custom_filters` for repository calls by hand, e.g. a per-field `if query.x is not None: filters.append(FilterCondition(...))` block repeated in each service/controller method. Find every place that currently does this (every construction of `FilterCondition(...)` or a `custom_filters` dict outside `base_repository.py` itself) and replace it with a declarative version:
 
 - Define query-param schemas (Pydantic `BaseModel` or this product's equivalent request-validation layer) where each filterable field declares its own mapping via field metadata — e.g. a `filter_field(operator, target=None)` helper that stores `{"filter_op": operator, "filter_target": target}` on the field, and a `custom_filter_field(name=None)` helper for fields that feed `custom_filters` instead.
 - Write two small, shared, reusable functions — e.g. `to_filter_conditions(query) -> list[FilterCondition]` and `to_custom_filters(query) -> dict[str, Any]` — that walk the schema's fields once, read that metadata, skip `None` values, and produce the `filters`/`custom_filters` arguments. These live in one shared module (e.g. alongside the query schemas), not duplicated per endpoint.
@@ -84,7 +83,7 @@ This product's controllers (routers/views — find the actual layer, framework m
 
 - Keep `FilterCondition`, `FilterOperator`, `RelationConfig`, `IncludeSpec`, `SortCondition`, `CustomFilterConfig`, and the `*NotAllowedError` exception classes — these are the public query vocabulary and don't need to change shape unless the method unification forces it.
 - Keep behavior 1:1 for anything not explicitly called out above — this is a structural refactor of the method surface, not a rewrite of filter/sort/include/search semantics.
-- Update every concrete repository subclass and every service/route/task/script call site found in step 4 as needed to match the new API — not just one representative example.
+- Update every concrete repository subclass and every service/route/task/script call site in the real inventory as needed to match the new API — not just one representative example.
 - If there are tests covering `base_repository.py` or any repository/service that calls it, run them after and fix breakage. If coverage is thin or absent for a given call site, at minimum manually trace through that call to confirm the new API produces the same query.
 
 ## Deliverable
