@@ -324,11 +324,12 @@ class BaseRepository(Generic[ModelType]):
         search: str | None = None,
         includes: list[str | IncludeSpec] | None = None,
         sorts: list[SortCondition] | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
         offset: int = 0,
         skip_tenant_scope: bool = False,
         skip_soft_delete_scope: bool = False,
     ) -> Sequence[ModelType]:
+        """limit=None fetches every matching row, unpaginated."""
         joined: set[str] = set()
 
         query = self._base_query()
@@ -344,7 +345,9 @@ class BaseRepository(Generic[ModelType]):
             # distinct primary keys first, then re-fetch + eager-load so
             # LIMIT/OFFSET reflect parent rows, not joined rows.
             pk_column = self.model.__mapper__.primary_key[0]
-            id_query = query.with_only_columns(distinct(pk_column)).limit(limit).offset(offset)
+            id_query = query.with_only_columns(distinct(pk_column)).offset(offset)
+            if limit is not None:
+                id_query = id_query.limit(limit)
             id_query = self._exec_options(id_query, skip_tenant_scope, skip_soft_delete_scope)
             id_result = await self.session.execute(id_query)
             ids = [row[0] for row in id_result.all()]
@@ -359,7 +362,9 @@ class BaseRepository(Generic[ModelType]):
             return result.scalars().unique().all()
 
         query = self._apply_includes(query, includes)
-        query = query.limit(limit).offset(offset)
+        query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
         query = self._exec_options(query, skip_tenant_scope, skip_soft_delete_scope)
         result = await self.session.execute(query)
         return result.scalars().unique().all()
